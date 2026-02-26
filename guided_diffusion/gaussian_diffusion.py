@@ -10,6 +10,7 @@ import math
 
 import numpy as np
 import torch as th
+import clip
 
 from .nn import mean_flat
 from .losses import normal_kl, discretized_gaussian_log_likelihood
@@ -906,3 +907,96 @@ def _extract_into_tensor(arr, timesteps, broadcast_shape):
     while len(res.shape) < len(broadcast_shape):
         res = res[..., None]
     return res.expand(broadcast_shape)
+
+class OTColor(GaussianDiffusion):
+    def A(self, x):
+        H = th.Tensor([0.2989, 0.5870, 0.1140]).to(x.device)
+        gray = (H.view(1, 3, 1, 1) * x).sum(dim=1, keepdim=True)
+        return gray#.expand(-1, 3, -1, -1) 
+    def get_vector(self, x_pred, x, t):
+        """Compute velocity field for flow matching."""
+        tmp = 1 - t
+        #print(f"t: {t:.4f}, tmp: {tmp:.4f}")
+        if tmp < 1e-5: tmp = 1e-5
+        return (x_pred - x) / tmp
+    
+    def ot_time_to_diffusion_time(self, t):
+        t = max(min(t, 0.999), 0.001)
+        target_alpha_cumprod = t**2 / (t**2 + (1 - t)**2)
+        diff = np.abs(self.alphas_cumprod - target_alpha_cumprod)
+        return int(np.argmin(diff))
+    
+    def compute_colorization_guidance(self, model, y, x, t, clip_model=None, text_features_pos=None, text_features_neg=None, clip_scale=1.0):
+        """Compute guidance gradient for colorization."""
+        t_idx = self.ot_time_to_diffusion_time(t)
+        with th.enable_grad():
+            x.requires_grad_(True)
+            sqrt_alphas_cumprod = self.sqrt_alphas_cumprod[t_idx]
+            x_dm = x * (sqrt_alphas_cumprod + self.sqrt_one_minus_alphas_cumprod[t_idx])
+            x_hat = self.p_mean_variance(
+                model=model, 
+                x=x_dm, 
+                t=th.tensor([t_idx], device=x.device)
+            )["pred_xstart"]
+            rt2 = (1 - t)**2 / (t**2 + (1 - t)**2)
+            res = y - self.A(x_hat) 
+            cons_loss = 0.5 * th.sum(res**2) / (rt2 * 0.446 + 0.01**2)
+            #print(f"Constraint loss: {cons_loss.item():.4f}")
+            
+            clip_loss = th.tensor(0.0, device=x.device)
+            if clip_model is not None:                
+                # Prepare image for CLIP: [-1, 1] -> [0, 1] -> resize to 224x224 -> normalize
+                x_hat_norm = (x_hat + 1.0) / 2.0
+                x_hat_resized = th.nn.functional.interpolate(x_hat_norm, size=(224, 224), mode='bilinear', align_corners=False)
+                
+                # ImageNet normalization for CLIP
+                mean = th.tensor([0.48145466, 0.4578275, 0.40821073], device=x.device).view(1, 3, 1, 1)
+                std = th.tensor([0.26862954, 0.26130258, 0.27577711], device=x.device).view(1, 3, 1, 1)
+                x_hat_clip = (x_hat_resized - mean) / std
+                
+                image_feature = clip_model.encode_image(x_hat_clip)
+                image_feature = image_feature / image_feature.norm(dim=-1, keepdim=True)
+
+                sim = th.cosine_similarity(image_feature, text_features_pos, dim=-1) 
+                sim_neg = th.cosine_similarity(image_feature, text_features_neg, dim=-1)
+                clip_loss = -sim.mean() + sim_neg.mean()
+            g = th.autograd.grad(cons_loss + clip_scale * clip_loss, x)[0]
+            return -g, x_hat.detach()  
+    def get_txt_features(self, clip_model, prompt):
+        text_inputs = clip.tokenize([prompt]).to('cuda')
+        with th.no_grad():
+            text_features = clip_model.encode_text(text_inputs)
+            text_features = text_features / text_features.norm(dim=-1, keepdim=True)
+        return text_features
+    def sample(self, model, x, num_steps=100, t0=0.0, clip_model=None, prompt="", negative_prompt="", clip_scale=1.0):
+        """
+        Sample colorized image from grayscale input.
+        
+        Args:
+            model: The trained diffusion model
+            x: input image [B, C, H, W]
+            num_steps: Number of sampling steps
+            t0: Starting time (0 = pure noise, 1 = clean)
+        
+        Returns:
+            Colorized image [B, C, H, W]
+        """
+        step = num_steps
+        dt = (1 - t0) / step
+        y = self.A(x) 
+        y +=  0.05 * th.randn_like(y)
+        xt = t0 * y + (1 - t0) * th.randn_like(x) 
+        time_step = np.linspace(t0, 1, step)
+        if clip_model is not None:
+            text_features_pos = self.get_txt_features(clip_model, prompt)
+            text_features_neg = self.get_txt_features(clip_model, negative_prompt)
+        for i, t_flow in enumerate(time_step):
+            if t_flow >= 1.0: t_flow = 0.999
+            print(f"Sampling step {i+1}/{step}, time {t_flow:.4f}")
+            g, x_pred = self.compute_colorization_guidance(model, y, xt, t_flow, clip_model=clip_model, text_features_pos=text_features_pos, text_features_neg=text_features_neg, clip_scale=clip_scale)
+            v_base = self.get_vector(x_pred, xt, t_flow)
+            lambda_t = (1.0 - t_flow) / (t_flow)
+            #print(lambda_t)
+            v = v_base + lambda_t * g
+            xt = xt + v * dt
+        return xt, y

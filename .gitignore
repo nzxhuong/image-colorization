@@ -1,3 +1,9 @@
 .DS_Store
 __pycache__/
 classify_image_graph_def.pb
+guided_diffusion.egg-info/
+model/
+.github/
+*.png
+*.jpg
+!*_comparison.png

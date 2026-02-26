@@ -1,5 +1,31 @@
 # guided-diffusion
 
+## Fork Modifications
+
+This fork adds image colorization capabilities with CLIP guidance to the original guided-diffusion model.
+
+**Added Features:**
+- Image colorization using diffusion models with CLIP guidance
+- New `OTColor` class in `gaussian_diffusion.py` that implements the colorization algorithm using optimal transport flow matching
+- New script: `colorize_sample.py` for colorizing grayscale images
+
+**Usage Example:**
+```bash
+python scripts/colorize_sample.py --attention_resolutions 32,16,8 --class_cond False --diffusion_steps 1000 --image_size 256 --learn_sigma True --noise_schedule linear --num_channels 256 --num_head_channels 64 --num_res_blocks 2 --resblock_updown True --use_fp16 True --use_scale_shift_norm True --model_path model/256x256_diffusion_uncond.pt --input_path image.png --num_steps 200 --clip_scale 5000
+```
+
+You can customize the colorization by editing the prompts in [colorize_sample.py](scripts/colorize_sample.py):
+```python
+prompt = "red fish"
+negative_prompt = "a grayscale image with no color"
+```
+
+**Example Results:**
+
+![Colorization Example](colorized_image_comparison.png)
+
+## Original Repository
+
 This is the codebase for [Diffusion Models Beat GANS on Image Synthesis](http://arxiv.org/abs/2105.05233).
 
 This repository is based on [openai/improved-diffusion](https://github.com/openai/improved-diffusion), with modifications for classifier conditioning and architecture improvements.
